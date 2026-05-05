@@ -18,6 +18,10 @@ const (
 	// Relay → Client
 	MsgRemoteResult MessageType = "remote_result"
 	MsgStoreList    MessageType = "store_list"
+
+	// Relay → Agent & Client
+	MsgTunnelData  MessageType = "tunnel_data"  // payload: base64 TCP bytes
+	MsgTunnelClose MessageType = "tunnel_close" // sesi tunnel ditutup
 )
 
 type Message struct {
@@ -38,6 +42,9 @@ type Message struct {
 
 	// Store list
 	Stores []StoreInfo `json:"stores,omitempty"`
+
+	// Tunnel data
+	Data []byte `json:"data,omitempty"` // raw TCP bytes
 }
 
 type StoreInfo struct {

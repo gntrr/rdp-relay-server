@@ -36,6 +36,13 @@ func ServeAgent(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TODO: validasi token msg.Token di sini
+	tokens := loadTokens()
+	if !validateToken(tokens, msg.StoreID, msg.Token) {
+		log.Printf("[AGENT] Token invalid untuk store: %s", msg.StoreID)
+		conn.WriteJSON(Message{Type: "error", StoreID: "unauthorized"})
+		conn.Close()
+		return
+	}
 
 	agent := &Agent{
 		StoreID: msg.StoreID,
@@ -84,6 +91,22 @@ func (a *Agent) readPump() {
 				continue
 			}
 			session.HandleAgentResponse(msg.Accepted)
+
+		case MsgTunnelData:
+			// Data RDP dari relay (berasal dari IT support)
+			// Forward ke RDP lokal di PC kasir
+			session, ok := a.hub.GetSession(msg.SessionID)
+			if !ok {
+				continue
+			}
+			go session.ForwardToLocal(msg.Data)
+
+		case MsgTunnelClose:
+			session, ok := a.hub.GetSession(msg.SessionID)
+			if !ok {
+				continue
+			}
+			session.CloseFromAgent()
 
 		case MsgPong:
 			// heartbeat balik

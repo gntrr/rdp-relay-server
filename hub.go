@@ -69,3 +69,14 @@ func (h *Hub) GetSession(sessionID string) (*Session, bool) {
 	session, ok := h.sessions[sessionID]
 	return session, ok
 }
+
+func (h *Hub) GetStoreList() []StoreInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	stores := []StoreInfo{}
+	for id := range h.agents {
+		stores = append(stores, StoreInfo{StoreID: id, Online: true})
+	}
+	return stores
+}

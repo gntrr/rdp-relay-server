@@ -2,9 +2,9 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"net"
+	"sync"
 
 	"github.com/google/uuid"
 )
@@ -13,8 +13,11 @@ type Session struct {
 	ID         string
 	Agent      *Agent
 	Client     *Client
+	Port       int
 	hub        *Hub
 	responseCh chan bool
+	fromAgent  chan []byte
+	mu         sync.RWMutex
 }
 
 func NewSession(agent *Agent, client *Client, hub *Hub) *Session {
@@ -77,31 +80,80 @@ func (s *Session) WaitAndBridge() {
 	go s.bridgeRDP(listener)
 }
 
+// Bridge via WebSocket
 func (s *Session) bridgeRDP(listener net.Listener) {
 	defer listener.Close()
+	defer s.hub.RemoveSession(s.ID)
 
-	// Terima satu koneksi RDP dari IT support
-	clientConn, err := listener.Accept()
+	log.Printf("[SESSION] Menunggu koneksi RDP dari IT support, port=%d", s.Port)
+
+	// Terima koneksi RDP dari IT support
+	itConn, err := listener.Accept()
 	if err != nil {
+		log.Println("[SESSION] Listener error:", err)
 		return
 	}
-	defer clientConn.Close()
+	defer itConn.Close()
 
-	// Koneksi ke RDP lokal di PC kasir via agent
-	// Note: ini simplified — di implementasi penuh,
-	// agent perlu forward TCP juga via WebSocket
-	agentConn, err := net.Dial("tcp", fmt.Sprintf("%s:3389", s.Agent.StoreID))
-	if err != nil {
-		log.Println("[SESSION] Gagal konek ke agent RDP:", err)
-		return
+	log.Printf("[SESSION] IT Support konek via RDP, mulai bridge...")
+
+	// Channel untuk data dari agent → IT support
+	fromAgent := make(chan []byte, 100)
+
+	// Simpan channel ini di session agar agent bisa kirim data kesini
+	s.mu.Lock()
+	s.fromAgent = fromAgent
+	s.mu.Unlock()
+
+	// Beritahu agent untuk mulai connect ke RDP lokal
+	s.Agent.Send(Message{
+		Type:      MsgRemoteRequest,
+		SessionID: s.ID,
+	})
+
+	// Goroutine: baca dari IT support, kirim ke agent via WebSocket
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := itConn.Read(buf)
+			if err != nil {
+				s.Agent.Send(Message{
+					Type:      MsgTunnelClose,
+					SessionID: s.ID,
+				})
+				return
+			}
+
+			// Kirim ke agent sebagai WebSocket message
+			data := make([]byte, n)
+			copy(data, buf[:n])
+			s.Agent.Send(Message{
+				Type:      MsgTunnelData,
+				SessionID: s.ID,
+				Data:      data,
+			})
+		}
+	}()
+
+	// Baca data dari agent, forward ke IT support
+	for data := range fromAgent {
+		if _, err := itConn.Write(data); err != nil {
+			break
+		}
 	}
-	defer agentConn.Close()
 
-	// Pipe dua arah
-	go io.Copy(agentConn, clientConn)
-	io.Copy(clientConn, agentConn)
+	log.Printf("[SESSION] Bridge selesai: %s", s.ID)
+}
 
-	log.Printf("[SESSION] Sesi selesai: %s", s.ID)
+// Dipanggil saat agent kirim data RDP balik ke relay
+func (s *Session) PushFromAgent(data []byte) {
+	s.mu.RLock()
+	ch := s.fromAgent
+	s.mu.RUnlock()
+
+	if ch != nil {
+		ch <- data
+	}
 }
 
 func getFreePort() (int, net.Listener, error) {
@@ -113,4 +165,27 @@ func getFreePort() (int, net.Listener, error) {
 		}
 	}
 	return 0, nil, fmt.Errorf("no free port available")
+}
+
+// ForwardToLocal — dipanggil relay saat ada data dari IT support
+// Agent akan forward data ini ke RDP lokal (localhost:3389)
+func (s *Session) ForwardToLocal(data []byte) {
+	s.mu.RLock()
+	ch := s.fromAgent
+	s.mu.RUnlock()
+
+	if ch != nil {
+		ch <- data
+	}
+}
+
+// CloseFromAgent — dipanggil relay saat IT support disconnect
+func (s *Session) CloseFromAgent() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.fromAgent != nil {
+		close(s.fromAgent)
+		s.fromAgent = nil
+	}
 }
