@@ -14,7 +14,14 @@ type Agent struct {
 	conn    *websocket.Conn
 	send    chan Message
 	hub     *Hub
+	done 	chan struct{} // stop signal for writePump/pingLoop
 }
+
+const (
+	pongWait = 60 * time.Second // max waiting pong before died
+	pingPeriod = (pongWait * 9) // send ping faster than pongWait
+	writeWait = 10 * time.Second // max time for write message
+)
 
 func ServeAgent(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
@@ -49,13 +56,26 @@ func ServeAgent(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		conn:    conn,
 		send:    make(chan Message, 10),
 		hub:     hub,
+		done: 	make(chan struct{}),
 	}
 
 	hub.RegisterAgent(agent)
 	defer hub.UnregisterAgent(agent.StoreID)
+	defer close(agent.done)
+
+	// Setup heartbeat
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+	conn.SetReadLimit(512 * 1024)
 
 	// Goroutine untuk kirim pesan ke agent
 	go agent.writePump()
+
+	// Goroutine untuk kirim ping berkala
+	go agent.pingLoop()
 
 	// Baca pesan dari agent (blocking)
 	agent.readPump()
@@ -73,8 +93,12 @@ func (a *Agent) readPump() {
 	for {
 		_, raw, err := a.conn.ReadMessage()
 		if err != nil {
-			log.Printf("[AGENT] %s disconnected: %v", a.StoreID, err)
-			break
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+				log.Printf("[AGENT] Unexpected close untuk %s: %v", a.StoreID, err)
+			} else {
+				log.Printf("[AGENT] %s disconnected: %v", a.StoreID, err)
+			}
+			return
 		}
 
 		var msg Message
@@ -119,6 +143,14 @@ func (a *Agent) writePump() {
 	defer ticker.Stop()
 	defer a.conn.Close()
 
+	for msg := range a.send {
+		a.conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := a.conn.WriteJSON(msg); err != nil {
+			log.Printf("[AGENT] Write error untuk %s: %v", a.StoreID, err)
+			return
+		}
+	}
+
 	for {
 		select {
 		case msg, ok := <-a.send:
@@ -136,4 +168,25 @@ func (a *Agent) writePump() {
 
 func (a *Agent) Send(msg Message) {
 	a.send <- msg
+}
+
+// pingLoop kirim ping frame secara berkala
+// kalau pongWait terlampaui (agent tidak balas), ReadMessage di readPump
+// akan error karena deadline lewat, dan trigger cleanup
+func (a *Agent) pingLoop() {
+	ticker := time.NewTicker(pingPeriod)
+	defer ticker.Stop()
+
+	for {
+		select {
+			case <-ticker.C:
+			a.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := a.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				log.Printf("[AGENT] Ping gagal untuk %s: %v", a.StoreID, err)
+				return
+			}
+			case <-a.done:
+			return
+		}
+	}
 }

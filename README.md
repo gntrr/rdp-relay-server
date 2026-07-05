@@ -93,7 +93,7 @@ Semua pesan dikirim dalam format **JSON** melalui WebSocket.
 |--------------|----------|-------------------------------------------------|
 | `type`       | string   | Tipe pesan (lihat tabel di bawah)               |
 | `store_id`   | string   | ID toko (digunakan saat register / request)     |
-| `token`      | string   | Token autentikasi agent                         |
+| `token`      | string   | Token autentikasi agent atau client             |
 | `client_name`| string   | Nama IT Support yang terhubung                  |
 | `session_id` | string   | UUID sesi remote yang aktif                     |
 | `requester`  | string   | Nama client yang request remote                 |
@@ -108,14 +108,14 @@ Semua pesan dikirim dalam format **JSON** melalui WebSocket.
 |---------------------|-----------------------|-----------------------------------------------|
 | `register`          | Agent → Relay         | Mendaftarkan agent dengan store_id dan token  |
 | `remote_response`   | Agent → Relay         | Respon accept/reject dari operator kasir      |
-| `pong`              | Agent → Relay         | Heartbeat balasan                             |
 | `request_remote`    | Client → Relay        | Permintaan remote ke toko tertentu            |
-| `ping`              | Client → Relay        | Heartbeat                                     |
 | `remote_request`    | Relay → Agent         | Notifikasi ada permintaan remote masuk        |
 | `remote_result`     | Relay → Client        | Hasil permintaan remote (accepted + rdp_port) |
 | `store_list`        | Relay → Client        | Daftar toko yang sedang online                |
 | `tunnel_data`       | Relay ↔ Agent/Client  | Raw TCP bytes untuk tunnel RDP                |
 | `tunnel_close`      | Relay ↔ Agent/Client  | Notifikasi penutupan tunnel                   |
+
+> **Catatan:** Heartbeat dilakukan di level WebSocket protocol (ping/pong frames), bukan melalui pesan JSON. Koneksi akan diputus otomatis jika tidak ada pong dalam **60 detik**.
 
 ---
 
@@ -123,7 +123,7 @@ Semua pesan dikirim dalam format **JSON** melalui WebSocket.
 
 Pastikan sudah menginstall:
 
-- **Go** versi `1.21` atau lebih baru
+- **Go** versi `1.26.1` atau lebih baru
   - Cek: `go version`
   - Download: [https://go.dev/dl](https://go.dev/dl)
 - **Git** (untuk clone repo)
@@ -149,31 +149,39 @@ Perintah ini akan mengunduh semua dependencies yang diperlukan (`gorilla/websock
 
 ### 3. Set Environment Variable untuk Token
 
-Server menggunakan autentikasi berbasis token. Token dikonfigurasi melalui environment variable `STORE_TOKENS` dengan format:
+Server menggunakan autentikasi berbasis token untuk **Agent** maupun **Client**. Keduanya dikonfigurasi melalui environment variable:
 
 ```
 STORE_TOKENS=store-id-1:token1,store-id-2:token2
+CLIENT_AUTH_TOKENS=client-name-1:token1,client-name-2:token2
+ALLOWED_ORIGINS=https://app.example.com,tauri://localhost
 ```
 
 **Contoh (Linux/macOS):**
 
 ```bash
 export STORE_TOKENS="store-bdg-01:rahasia123,store-jkt-01:rahasia456"
+export CLIENT_AUTH_TOKENS="john-it:clienttoken1,jane-it:clienttoken2"
+export ALLOWED_ORIGINS="https://app.example.com,tauri://localhost"
 ```
 
 **Contoh (Windows CMD):**
 
 ```cmd
 set STORE_TOKENS=store-bdg-01:rahasia123,store-jkt-01:rahasia456
+set CLIENT_AUTH_TOKENS=john-it:clienttoken1,jane-it:clienttoken2
+set ALLOWED_ORIGINS=https://app.example.com,tauri://localhost
 ```
 
 **Contoh (Windows PowerShell):**
 
 ```powershell
 $env:STORE_TOKENS = "store-bdg-01:rahasia123,store-jkt-01:rahasia456"
+$env:CLIENT_AUTH_TOKENS = "john-it:clienttoken1,jane-it:clienttoken2"
+$env:ALLOWED_ORIGINS = "https://app.example.com,tauri://localhost"
 ```
 
-> ⚠️ **Penting**: Jika `STORE_TOKENS` tidak di-set, **semua agent akan ditolak** karena token tidak akan match.
+> ⚠️ **Penting**: Jika `STORE_TOKENS` tidak di-set, **semua agent akan ditolak**. Jika `CLIENT_AUTH_TOKENS` tidak di-set, semua client diterima tanpa autentikasi. Jika `ALLOWED_ORIGINS` tidak di-set, semua origin diizinkan (mode development).
 
 ### 4. Jalankan Server
 
@@ -210,9 +218,11 @@ Harusnya mendapat response `400 Bad Request` (karena butuh WebSocket upgrade), y
 
 ## Konfigurasi
 
-| Environment Variable | Default | Keterangan                                                                 |
-|----------------------|---------|----------------------------------------------------------------------------|
-| `STORE_TOKENS`       | *(kosong)* | Daftar token agent. Format: `store_id:token,store_id:token`             |
+| Environment Variable  | Default      | Keterangan                                                                          |
+|-----------------------|--------------|-------------------------------------------------------------------------------------|
+| `STORE_TOKENS`        | *(kosong)*   | Daftar token agent. Format: `store_id:token,store_id:token`                         |
+| `CLIENT_AUTH_TOKENS`  | *(kosong)*   | Daftar token client IT Support. Format: `client_name:token,client_name:token`. Jika tidak di-set, semua client diterima. |
+| `ALLOWED_ORIGINS`     | *(kosong)*   | Whitelist origin WebSocket. Format: `https://domain1.com,tauri://localhost`. Jika kosong, semua origin diizinkan. |
 
 ### Port yang Digunakan
 
@@ -255,9 +265,13 @@ Kirim pesan pertama setelah WebSocket connect ke `ws://localhost:8080/client`:
 
 ```json
 {
-  "client_name": "John IT Support"
+  "type": "identify",
+  "client_name": "John IT Support",
+  "token": "clienttoken1"
 }
 ```
+
+> Jika `CLIENT_AUTH_TOKENS` tidak di-set di server, field `token` bisa dikosongkan. Jika token salah, koneksi akan diputus dengan pesan error.
 
 Server akan langsung membalas dengan daftar toko online:
 
@@ -298,7 +312,7 @@ IT Support kemudian bisa konek via RDP client ke `<ip-relay-server>:9000`.
 
 > ⚠️ Proyek ini masih dalam tahap pengembangan. Beberapa hal perlu diperhatikan sebelum digunakan di production:
 
-1. **Validasi Origin WebSocket** — Saat ini semua origin diizinkan (`CheckOrigin` return `true`). Batasi sesuai domain yang diizinkan di production.
+1. **Validasi Origin WebSocket** — Origin dapat dibatasi via environment variable `ALLOWED_ORIGINS`. Jika tidak di-set, semua origin diizinkan (tidak aman untuk production). Set nilai ini sebelum deploy.
 2. **Token Management** — Token saat ini berupa plain text di environment variable. Pertimbangkan menggunakan secret manager atau hashing.
 3. **TLS/HTTPS** — Jalankan server di belakang reverse proxy (seperti Nginx) dengan SSL/TLS aktif agar komunikasi WebSocket terenkripsi (`wss://`).
 4. **Timeout Session** — Belum ada timeout untuk menunggu response agent (`remote_response`). Tambahkan `context` dengan deadline agar tidak ada goroutine yang menggantung selamanya.

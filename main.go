@@ -7,9 +7,25 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+var allowedOrigins = loadAllowedOrigins()
 var upgrader = websocket.Upgrader{
+	ReadBufferSize: 1024,
+	WriteBufferSize: 1024,
 	CheckOrigin: func(r *http.Request) bool {
-		return true // TODO: validasi origin di production
+		origin := r.Header.Get("Origin")
+
+		// Kalau ALLOWED_ORIGINS nggak di-set sama sekali → mode dev, allow semua
+		// (biar nggak ribet pas development lokal)
+		if len(allowedOrigins) == 0 {
+			return true
+		}
+
+		// Origin kosong (misal dari Tauri native app yang nggak kirim header ini)
+		if origin == "" {
+			return true
+		}
+
+		return allowedOrigins[origin]
 	},
 }
 

@@ -14,6 +14,7 @@ type Client struct {
 	conn *websocket.Conn
 	send chan Message
 	hub  *Hub
+	done chan struct{}
 }
 
 func ServeClient(hub *Hub, w http.ResponseWriter, r *http.Request) {
@@ -26,6 +27,7 @@ func ServeClient(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	// Tunggu pesan pertama — harus identify dulu siapa clientnya
 	_, raw, err := conn.ReadMessage()
 	if err != nil {
+		conn.Close()
 		return
 	}
 
@@ -35,14 +37,34 @@ func ServeClient(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validasi token client
+	clientTokens := loadClientTokens()
+	if !validateClientToken(clientTokens, msg.ClientName, msg.Token) {
+		log.Printf("[CLIENT] Token invalid untuk: %s", msg.ClientName)
+		conn.WriteJSON(Message{Type: "error", ClientName: "unauthorized"})
+		conn.Close()
+		return
+	}
+
 	client := &Client{
 		Name: msg.ClientName,
 		conn: conn,
 		send: make(chan Message, 10),
 		hub:  hub,
+		done: make(chan struct{}),
 	}
 
 	log.Printf("[CLIENT] IT Support connected: %s", client.Name)
+
+	defer close(client.done) // pastikan pingLoop berhenti pas fungsi ini exit
+
+	// Setup heartbeat, sebelum readPump() dipanggil
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+	conn.SetReadLimit(512 * 1024)
 
 	// Langsung kirim daftar store yang online
 	client.Send(Message{
@@ -51,7 +73,32 @@ func ServeClient(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	})
 
 	go client.writePump()
+	go client.pingLoop()
+
 	client.readPump()
+
+	log.Printf("[CLIENT] IT Support disconnected: %s", client.Name)
+}
+
+// pingLoop kirim ping frame secara berkala
+// kalau pongWait terlampaui (agent tidak balas), ReadMessage di readPump
+// akan error karena deadline lewat, dan trigger cleanup
+func (c *Client) pingLoop() {
+	ticker := time.NewTicker(pingPeriod)
+	defer ticker.Stop()
+
+	for {
+		select {
+			case <-ticker.C:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				log.Printf("[CLIENT] Ping gagal untuk %s: %v", c.Name, err)
+				return
+			}
+			case <-c.done:
+			return
+		}
+	}
 }
 
 func (c *Client) readPump() {
