@@ -80,3 +80,9 @@ func (h *Hub) GetStoreList() []StoreInfo {
 	}
 	return stores
 }
+
+func (h *Hub) CreateSession(id string, agent *Agent, client *Client) *Session {
+	session := NewSession(id, agent, client, h)
+	h.AddSession(session)
+	return session
+}

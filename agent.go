@@ -108,32 +108,39 @@ func (a *Agent) readPump() {
 
 		switch msg.Type {
 
-		case MsgRemoteResponse:
-			// Agent jawab accept/reject dari operator kasir
-			session, ok := a.hub.GetSession(msg.SessionID)
-			if !ok {
-				continue
-			}
-			session.HandleAgentResponse(msg.Accepted)
+			case MsgRemoteResponse:
+				session, ok := a.hub.GetSession(msg.SessionID)
+				if !ok {
+					continue
+				}
+				if msg.Accepted {
+					session.Client.Send(Message{
+						Type:      MsgRemoteResult,
+						SessionID: session.ID,
+						Accepted:  true,
+					})
+				} else {
+					session.Client.Send(Message{
+						Type:      MsgRemoteResult,
+						SessionID: session.ID,
+						Accepted:  false,
+					})
+					a.hub.RemoveSession(session.ID)
+				}
 
-		case MsgTunnelData:
-			// Data RDP dari relay (berasal dari IT support)
-			// Forward ke RDP lokal di PC kasir
-			session, ok := a.hub.GetSession(msg.SessionID)
-			if !ok {
-				continue
-			}
-			go session.ForwardToLocal(msg.Data)
+			case MsgTunnelData:
+				session, ok := a.hub.GetSession(msg.SessionID)
+				if !ok {
+					continue
+				}
+				session.ForwardToClient(msg.Data)
 
-		case MsgTunnelClose:
-			session, ok := a.hub.GetSession(msg.SessionID)
-			if !ok {
-				continue
-			}
-			session.CloseFromAgent()
-
-		case MsgPong:
-			// heartbeat balik
+			case MsgTunnelClose:
+				session, ok := a.hub.GetSession(msg.SessionID)
+				if !ok {
+					continue
+				}
+				session.CloseFromAgent()
 		}
 	}
 }

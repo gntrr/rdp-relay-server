@@ -124,24 +124,35 @@ func (c *Client) readPump() {
 
 		switch msg.Type {
 
-		case MsgRequestRemote:
-			agent, ok := c.hub.GetAgent(msg.StoreID)
-			if !ok {
-				// Store tidak online
-				c.Send(Message{
-					Type:      MsgRemoteResult,
-					SessionID: "",
-					Accepted:  false,
+			case MsgRequestRemote:
+				agent, ok := c.hub.GetAgent(msg.StoreID)
+				if !ok {
+					c.Send(Message{Type: "error", SessionID: "store_offline"})
+					continue
+				}
+
+				sessionID := generateSessionID() // pakai helper yang udah ada, atau uuid
+				session := c.hub.CreateSession(sessionID, agent, c)
+
+				agent.Send(Message{
+					Type:      MsgRemoteRequest,
+					SessionID: session.ID,
+					Requester: c.Name,
 				})
-				continue
-			}
 
-			// Buat session & tunggu response agent
-			session := NewSession(agent, c, c.hub)
-			go session.WaitAndBridge()
+			case MsgTunnelData:
+				session, ok := c.hub.GetSession(msg.SessionID)
+				if !ok {
+					continue
+				}
+				session.ForwardToAgent(msg.Data)
 
-		case MsgPong:
-			// heartbeat balik
+			case MsgTunnelClose:
+				session, ok := c.hub.GetSession(msg.SessionID)
+				if !ok {
+					continue
+				}
+				session.CloseFromClient()
 		}
 	}
 }

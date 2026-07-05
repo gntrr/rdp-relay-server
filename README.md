@@ -26,13 +26,13 @@ RDP Relay Server adalah server penghubung (*relay*) berbasis **WebSocket** yang 
 |  (PC Kasir Toko) |    /agent endpoint      |   (Proyek ini)    |    /client endpoint     | (IT Support)     |
 +------------------+                         +-------------------+                         +------------------+
                                                       |
-                                              Bridge RDP via
-                                              Port Dinamis (9000-9100)
+                                              Bridge RDP data
+                                              via WebSocket tunnel
 ```
 
 - **Agent**: Aplikasi yang berjalan di PC kasir setiap toko. Mendaftarkan diri ke relay menggunakan `store_id` dan `token`.
 - **Client**: Aplikasi yang digunakan IT Support untuk melihat daftar toko online dan meminta koneksi remote.
-- **Relay Server**: Server ini. Menjadi perantara dan membuka tunnel RDP antara kedua pihak.
+- **Relay Server**: Server ini. Menjadi perantara dan meneruskan data RDP antara kedua pihak melalui WebSocket tunnel.
 
 ---
 
@@ -45,16 +45,16 @@ Agent (Kasir)                  Relay Server                   Client (IT Support
      |--- register (store_id+token) |                                |
      |                              |                                |
      |                              | <-- WebSocket /client ---------|
-     |                              | <-- identify (client_name) ----|
+     |                              | <-- identify (name+token) -----|
      |                              |--- store_list (toko online) -->|
      |                              |                                |
      |                              | <-- request_remote (store_id) -|
      |<-- remote_request (session) -|                                |
      |                              |                                |
      |--- remote_response (accept) >|                                |
-     |                              |--- remote_result (port RDP) -->|
+     |                              |--- remote_result (accepted) -->|
      |                              |                                |
-     |<===== Tunnel RDP via WebSocket (port dinamis 9000-9100) =====>|
+     |<========== Tunnel RDP data via WebSocket relay ===============>|
      |                              |                                |
 ```
 
@@ -62,7 +62,7 @@ Agent (Kasir)                  Relay Server                   Client (IT Support
 2. Client (IT Support) terhubung ke `/client` dan menerima daftar toko yang sedang online.
 3. Client memilih toko dan mengirim permintaan `request_remote`.
 4. Relay meneruskan permintaan ke Agent → operator kasir **menerima atau menolak**.
-5. Jika diterima, relay membuka port dinamis (9000–9100) dan menjembatani traffic RDP melalui WebSocket tunnel.
+5. Jika diterima, relay meneruskan traffic RDP antara kedua pihak melalui WebSocket tunnel (`tunnel_data` / `tunnel_close`).
 
 ---
 
@@ -70,13 +70,13 @@ Agent (Kasir)                  Relay Server                   Client (IT Support
 
 ```
 rdp-relay-server/
-├── main.go       # Entry point, setup HTTP routing dan WebSocket upgrader
+├── main.go       # Entry point, setup HTTP routing, WebSocket upgrader, dan health check endpoint
 ├── hub.go        # Manajemen agent dan session yang aktif (thread-safe)
 ├── agent.go      # Logika koneksi dan komunikasi dengan Agent (PC kasir)
 ├── client.go     # Logika koneksi dan komunikasi dengan Client (IT Support)
 ├── session.go    # Manajemen sesi dan bridge RDP via WebSocket tunnel
 ├── message.go    # Definisi tipe dan struktur pesan (protokol komunikasi)
-├── auth.go       # Autentikasi token agent dari environment variable
+├── auth.go       # Autentikasi token agent & client, serta origin whitelist
 ├── go.mod        # Go module definition
 └── go.sum        # Checksum dependencies
 ```
@@ -110,7 +110,7 @@ Semua pesan dikirim dalam format **JSON** melalui WebSocket.
 | `remote_response`   | Agent → Relay         | Respon accept/reject dari operator kasir      |
 | `request_remote`    | Client → Relay        | Permintaan remote ke toko tertentu            |
 | `remote_request`    | Relay → Agent         | Notifikasi ada permintaan remote masuk        |
-| `remote_result`     | Relay → Client        | Hasil permintaan remote (accepted + rdp_port) |
+| `remote_result`     | Relay → Client        | Hasil permintaan remote (accepted/rejected)   |
 | `store_list`        | Relay → Client        | Daftar toko yang sedang online                |
 | `tunnel_data`       | Relay ↔ Agent/Client  | Raw TCP bytes untuk tunnel RDP                |
 | `tunnel_close`      | Relay ↔ Agent/Client  | Notifikasi penutupan tunnel                   |
@@ -181,7 +181,7 @@ $env:CLIENT_AUTH_TOKENS = "john-it:clienttoken1,jane-it:clienttoken2"
 $env:ALLOWED_ORIGINS = "https://app.example.com,tauri://localhost"
 ```
 
-> ⚠️ **Penting**: Jika `STORE_TOKENS` tidak di-set, **semua agent akan ditolak**. Jika `CLIENT_AUTH_TOKENS` tidak di-set, semua client diterima tanpa autentikasi. Jika `ALLOWED_ORIGINS` tidak di-set, semua origin diizinkan (mode development).
+> ⚠️ **Penting**: Jika `STORE_TOKENS` tidak di-set, **semua agent akan ditolak**. Jika `CLIENT_AUTH_TOKENS` tidak di-set, **semua client juga akan ditolak**. Pastikan kedua variabel ini di-set sebelum menjalankan server. Jika `ALLOWED_ORIGINS` tidak di-set, semua origin diizinkan (mode development).
 
 ### 4. Jalankan Server
 
@@ -206,13 +206,21 @@ Output yang diharapkan:
 
 ### 5. Verifikasi Server Berjalan
 
-Coba akses endpoint berikut di browser atau curl:
+Gunakan endpoint health check:
+
+```bash
+curl -i http://localhost:8080/health
+```
+
+Harusnya mendapat response `200 OK`, yang berarti server sudah berjalan dengan benar.
+
+Atau coba akses endpoint WebSocket:
 
 ```bash
 curl -i http://localhost:8080/agent
 ```
 
-Harusnya mendapat response `400 Bad Request` (karena butuh WebSocket upgrade), yang berarti server sudah berjalan dengan benar.
+Harusnya mendapat response `400 Bad Request` (karena butuh WebSocket upgrade).
 
 ---
 
@@ -221,15 +229,22 @@ Harusnya mendapat response `400 Bad Request` (karena butuh WebSocket upgrade), y
 | Environment Variable  | Default      | Keterangan                                                                          |
 |-----------------------|--------------|-------------------------------------------------------------------------------------|
 | `STORE_TOKENS`        | *(kosong)*   | Daftar token agent. Format: `store_id:token,store_id:token`                         |
-| `CLIENT_AUTH_TOKENS`  | *(kosong)*   | Daftar token client IT Support. Format: `client_name:token,client_name:token`. Jika tidak di-set, semua client diterima. |
+| `CLIENT_AUTH_TOKENS`  | *(kosong)*   | Daftar token client IT Support. Format: `client_name:token,client_name:token`. **Wajib di-set**, jika kosong semua client ditolak. |
 | `ALLOWED_ORIGINS`     | *(kosong)*   | Whitelist origin WebSocket. Format: `https://domain1.com,tauri://localhost`. Jika kosong, semua origin diizinkan. |
+
+### Endpoint HTTP
+
+| Endpoint     | Protokol   | Keterangan                                      |
+|--------------|------------|-------------------------------------------------|
+| `/agent`     | WebSocket  | Koneksi agent (PC kasir toko)                   |
+| `/client`    | WebSocket  | Koneksi client (IT Support)                     |
+| `/health`    | HTTP GET   | Health check, return `200 OK`                   |
 
 ### Port yang Digunakan
 
 | Port        | Keterangan                                              |
 |-------------|---------------------------------------------------------|
 | `8080`      | Port utama server (WebSocket endpoint)                  |
-| `9000-9100` | Port dinamis untuk tunnel RDP per sesi                  |
 
 ---
 
@@ -271,7 +286,7 @@ Kirim pesan pertama setelah WebSocket connect ke `ws://localhost:8080/client`:
 }
 ```
 
-> Jika `CLIENT_AUTH_TOKENS` tidak di-set di server, field `token` bisa dikosongkan. Jika token salah, koneksi akan diputus dengan pesan error.
+> `CLIENT_AUTH_TOKENS` **wajib** di-set di server. Jika token salah atau `client_name` tidak terdaftar, koneksi akan diputus dengan pesan error `unauthorized`.
 
 Server akan langsung membalas dengan daftar toko online:
 
@@ -293,18 +308,17 @@ Untuk meminta remote ke toko tertentu:
 }
 ```
 
-Jika diterima, server membalas dengan port RDP:
+Jika diterima, server membalas:
 
 ```json
 {
   "type": "remote_result",
   "session_id": "<uuid-session>",
-  "accepted": true,
-  "rdp_port": 9000
+  "accepted": true
 }
 ```
 
-IT Support kemudian bisa konek via RDP client ke `<ip-relay-server>:9000`.
+Setelah itu, data RDP diteruskan melalui WebSocket tunnel menggunakan pesan `tunnel_data` dan `tunnel_close`.
 
 ---
 
