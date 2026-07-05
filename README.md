@@ -123,7 +123,7 @@ Semua pesan dikirim dalam format **JSON** melalui WebSocket.
 
 Pastikan sudah menginstall:
 
-- **Go** versi `1.26.1` atau lebih baru
+- **Go** versi `1.26.4` atau lebih baru
   - Cek: `go version`
   - Download: [https://go.dev/dl](https://go.dev/dl)
 - **Git** (untuk clone repo)
